@@ -9,6 +9,14 @@ import { readDesktopSession } from "./desktop-runtime.js";
 import { RunJournal, runsDirectory, writePrivateJson } from "./run-journal.js";
 import { WorkspaceWorkers } from "./workspace-workers.js";
 
+// Diagnostic trace for wake attempts (kept beside each attempt's wake.json).
+const debugWake = (file: string, event: string, extra?: unknown) => {
+  try {
+    fs.appendFileSync(path.join(path.dirname(file), "wake-debug.log"),
+      `${new Date().toISOString()} ${event} ${extra === undefined ? "" : JSON.stringify(extra)}\n`);
+  } catch { /* diagnostics must never break the pump */ }
+};
+
 /** This adapter may wake the native chat; it must never execute the queue task. */
 export interface NativeDesktopTrigger {
   inspect(sessionId: string): Promise<{ state: "idle" | "busy" | "waiting_input" | "offline"; workspace?: string; reason?: string }>;
@@ -98,7 +106,16 @@ function writeWakeIntent(file: string, intent: WakeIntent): void {
   // Force the intent and renamed directory entry to stable storage before native
   // submission. A machine restart must not erase our evidence of possible delivery.
   const fd = fs.openSync(file, "r");
-  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  try {
+    try {
+      fs.fsyncSync(fd);
+    } catch (error) {
+      // On an SMB/UNC share FlushFileBuffers can return EPERM (fsync unsupported).
+      // The write itself succeeded; durability is best-effort here rather than
+      // aborting a wake that already wrote its intent.
+      fs.appendFileSync(file + ".fsync-error.log", `${new Date().toISOString()} fsync failed: ${String((error as NodeJS.ErrnoException)?.code)} ${String((error as Error)?.message)}\n`);
+    }
+  } finally { fs.closeSync(fd); }
   // Windows cannot fsync a directory handle (FlushFileBuffers rejects it), and NTFS
   // journals directory entries with the file metadata, so the directory fsync is
   // POSIX-only. Without this guard every wake on Windows fails and the pump reports
@@ -245,6 +262,7 @@ export class PersistentDesktopService {
     const intentFile = path.join(journal.dir, "wake.json");
     const previous = readJson<WakeIntent>(intentFile);
     if (previous && (previous.sessionId !== this.registration.sessionId || previous.attemptId !== journal.attemptId)) throw new Error("Wake intent identity does not match its queue attempt");
+    debugWake(intentFile, "pump", { previous: previous?.state ?? null, wakeId: previous?.wakeId ?? null });
     if (previous && previous.state !== "rejected") {
       if (previous.state === "submitted") {modelReady();return this.result("wake_pending", { ...identity, wakeId: previous.wakeId });}
       if (this.trigger.findWake) {
@@ -259,7 +277,9 @@ export class PersistentDesktopService {
       return this.result("wake_uncertain", { ...identity, wakeId: previous.wakeId, reason: previous.error ?? "Native wake submission has not been confirmed; inspect the original desktop conversation before retrying" });
     }
     if (new DesktopQueue(this.config).listeners().some((listener) => listener.sessionId === this.registration.sessionId)) return this.result("listener_ready", identity);
+    debugWake(intentFile, "before-inspect");
     const native = await this.trigger.inspect(this.registration.sessionId);
+    debugWake(intentFile, "inspected", { state: native.state, reason: native.reason });
     if (native.state === "offline") return this.result("unavailable", { ...identity, reason: native.reason });
     if (native.state !== "idle") return this.result("session_busy", { ...identity, reason: native.reason ?? native.state });
     if (native.workspace && path.resolve(native.workspace) !== this.registration.workspace) return this.result("binding_mismatch", { ...identity, reason: "Native desktop workspace differs from the registered worker" });
@@ -271,10 +291,21 @@ export class PersistentDesktopService {
     // Persist before submission. A crash after this point is resolved by receipt lookup,
     // never by replaying an uncertain native prompt.
     writeWakeIntent(intentFile, intent);
-    const prompt = `[CODEX_QUEUE_WAKE ${intent.wakeId}]\n${new DesktopQueue(this.config).prepare(this.registration.sessionId, false, true).prompt}`;
+    debugWake(intentFile, "intent-written", { wakeId: intent.wakeId, model: request.model ?? null });
+    let prompt: string;
+    try {
+      prompt = `[CODEX_QUEUE_WAKE ${intent.wakeId}]\n${new DesktopQueue(this.config).prepare(this.registration.sessionId, false, true).prompt}`;
+    } catch (error) {
+      debugWake(intentFile, "prompt-build-threw", { error: String((error as Error)?.stack ?? error) });
+      throw error;
+    }
+    debugWake(intentFile, "prompt-built", { promptLen: prompt.length });
+    const startedAt = Date.now();
     try {
       const response = await this.trigger.wakeIdle(this.registration.sessionId, intent.wakeId, prompt, request.model);
+      debugWake(intentFile, "wakeIdle-returned", { ms: Date.now() - startedAt, response });
       writeWakeIntent(intentFile, { ...intent, state: response.accepted ? "submitted" : "rejected", receipt: response.receipt, updatedAt: new Date().toISOString() });
+      debugWake(intentFile, "intent-updated", { accepted: response.accepted });
       if(response.accepted)modelReady();
       if(response.error){
         journal.save({...journal.snapshot()!,status:'blocked',stopReason:'model_configuration_rejected',error:response.error});
@@ -283,6 +314,7 @@ export class PersistentDesktopService {
       return this.result(response.accepted ? "wake_submitted" : "wake_rejected", { ...identity, wakeId: intent.wakeId });
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
+      debugWake(intentFile, "wakeIdle-threw", { ms: Date.now() - startedAt, error: String((error as Error)?.stack ?? error) });
       writeWakeIntent(intentFile, { ...intent, state: "uncertain", error: reason, updatedAt: new Date().toISOString() });
       return this.result("wake_uncertain", { ...identity, wakeId: intent.wakeId, reason });
     }

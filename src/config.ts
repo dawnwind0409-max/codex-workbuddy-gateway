@@ -38,18 +38,28 @@ export interface Config {
 
 function defaultElectronPath(): string {
   if (process.platform !== "win32") return "/Applications/WorkBuddy.app/Contents/MacOS/Electron";
-  // WorkBuddyCN installs versioned builds under D:\WorkBuddyCN\versions\<semver>\WorkBuddy-app.exe.
-  try {
-    const versions = fs.readdirSync("D:\\WorkBuddyCN\\versions", { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && /^\d+\.\d+\.\d+$/.test(entry.name))
-      .map((entry) => entry.name)
-      .sort();
-    const latest = versions[versions.length - 1];
-    if (latest) {
-      const candidate = path.join("D:\\WorkBuddyCN\\versions", latest, "WorkBuddy-app.exe");
-      if (fs.existsSync(candidate)) return candidate;
-    }
-  } catch { /* fall through to the pinned fallback below */ }
+  // WorkBuddyCN installation roots on Windows. D:\WorkBuddyCN is the original
+  // manual layout; the store build also installs versioned builds under
+  // %LOCALAPPDATA%\Programs\WorkBuddy\versions\<semver>\WorkBuddy-app.exe.
+  const localAppData = process.env.LOCALAPPDATA ?? path.join(process.env.USERPROFILE ?? os.homedir(), "AppData", "Local");
+  const roots = ["D:\\WorkBuddyCN\\versions", path.join(localAppData, "Programs", "WorkBuddy", "versions")];
+  const compare = (a: string, b: string): number => {
+    const x = a.split(".").map(Number), y = b.split(".").map(Number);
+    return (x[0] ?? 0) - (y[0] ?? 0) || (x[1] ?? 0) - (y[1] ?? 0) || (x[2] ?? 0) - (y[2] ?? 0);
+  };
+  let best: { root: string; version: string } | undefined;
+  for (const root of roots) {
+    try {
+      const versions = fs.readdirSync(root, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && /^\d+\.\d+\.\d+$/.test(entry.name))
+        .map((entry) => entry.name)
+        .sort(compare);
+      const latest = versions[versions.length - 1];
+      if (!latest || !fs.existsSync(path.join(root, latest, "WorkBuddy-app.exe"))) continue;
+      if (!best || compare(latest, best.version) > 0) best = { root, version: latest };
+    } catch { /* try the next install root */ }
+  }
+  if (best) return path.join(best.root, best.version, "WorkBuddy-app.exe");
   return "D:\\WorkBuddyCN\\versions\\5.12.3\\WorkBuddy-app.exe";
 }
 
