@@ -79,6 +79,10 @@ async function installWindowsHub() {
       AGENT_HUB_STATE_DIR: directory,
       AGENT_HUB_PORT: process.env.AGENT_HUB_PORT ?? "18492",
       AGENT_HUB_MAX_CONCURRENT: process.env.AGENT_HUB_MAX_CONCURRENT ?? "1",
+      // The hub service must also receive the configured WorkBuddy paths; without
+      // them the service falls back to D:\WorkBuddyCN and relative DB paths.
+      ...Object.fromEntries(Object.entries(process.env).filter(([key, value]) =>
+        key.startsWith("WORKBUDDY_") && typeof value === "string" && value !== "")),
     },
     workingDir: root,
     stdoutLog: path.join(directory, "stdout.log"),
