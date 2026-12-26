@@ -23,7 +23,10 @@ function parseCimJson(output: string): Array<Record<string, unknown>> {
   return Array.isArray(parsed) ? (parsed as Array<Record<string, unknown>>) : [parsed as Record<string, unknown>];
 }
 
-function cimProcesses(filter: string, timeoutMs = 8000): WindowsProcessInfo[] {
+// Windows PowerShell 5.1 cold start + CIM query can take ~7-10 s on some
+// machines; the original 8 s timeout intermittently returned [] and the hub
+// mis-read a running WorkBuddy as not running. Give the query more headroom.
+function cimProcesses(filter: string, timeoutMs = 30000): WindowsProcessInfo[] {
   const script = `Get-CimInstance Win32_Process -Filter "${filter}" | Select-Object ProcessId,ParentProcessId,CommandLine,ExecutablePath | ConvertTo-Json -Compress`;
   const output = run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], timeoutMs);
   return parseCimJson(output)
