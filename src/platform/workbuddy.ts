@@ -59,7 +59,8 @@ export class WorkBuddyProvider implements AgentProvider {
     const task = await this.coordinator.sync(run.providerTaskId);
     const snapshot = task.attemptId ? this.client.runSnapshot(task.attemptId) : undefined;
     const claimed = task.attemptId && fs.existsSync(path.join(runsDirectory(this.config), task.attemptId, "claim.json"));
-    const active = snapshot?.status === "queued" || snapshot?.status === "working" || Boolean(claimed && !snapshot?.stopReason);
+    const settled = ["blocked", "cancelled", "failed", "completed", "accepted", "expired"].includes(String(snapshot?.status ?? ""));
+    const active = snapshot?.status === "queued" || snapshot?.status === "working" || Boolean(claimed && !snapshot?.stopReason && !settled);
     const status = task.state === "working" ? "running" : ["needs_review", "completed", "accepted"].includes(task.state) ? "completed" : task.state === "cancelled" ? "cancelled" : task.state === "failed" ? "failed" : task.state === "blocked" ? "blocked" : "queued";
     return { status, holdsCapacity: active, attemptId: task.attemptId, sessionId: task.sessionId, runtimeSource: task.runtimeSource, error: task.blockingReason, accepted: task.state === "accepted", events: this.store.listMessages(task.taskId).map(message => ({ key: `${task.attemptId}:${message.message_id}`, type: "provider", text: messageText(message).slice(0, 32_000) })) };
   }
